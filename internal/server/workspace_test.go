@@ -642,3 +642,55 @@ func TestDeleteWorkspace_CoordinatesWithLazyEnsureSnapshotTag(t *testing.T) {
 		t.Errorf("post-delete EnsureSnapshotTag created orphan tags: %+v", tags)
 	}
 }
+
+type failFindTasksByWorkspaceStore struct {
+	store.Store
+	err error
+}
+
+func (s *failFindTasksByWorkspaceStore) FindTasksByWorkspace(context.Context, string, string, int64) ([]string, error) {
+	return nil, s.err
+}
+
+func TestDeleteWorkspace_FindTasksErrorPreservesTags(t *testing.T) {
+	ctx := t.Context()
+	sub := substratetest.NewServer(t)
+	mem := memory.NewStore()
+	locker := lock.NewMemoryLocker()
+	wsMgr := controller.NewWorkspaceManager(sub.Client(), controller.WorkspaceManagerOptions{
+		Locker:      locker,
+		Store:       mem,
+		SetupRunner: &testSetupRunner{},
+	})
+	setupSrv := server.NewServer(mem, newTestTaskManager(sub), server.Options{
+		Locker:           locker,
+		WorkspaceManager: wsMgr,
+	})
+
+	if _, err := setupSrv.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{
+		Workspace: &v1alpha1.Workspace{
+			Metadata: &v1alpha1.ObjectMeta{Name: "prewarmed-ws"},
+			Spec: &v1alpha1.WorkspaceSpec{
+				Profile: prewarmProfile,
+				Setup:   &v1alpha1.WorkspaceSetup{Commands: []string{"true"}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("CreateWorkspace: %v", err)
+	}
+
+	failSrv := server.NewServer(
+		&failFindTasksByWorkspaceStore{Store: mem, err: errors.New("db timeout")},
+		newTestTaskManager(sub),
+		server.Options{Locker: locker, WorkspaceManager: wsMgr},
+	)
+	if _, err := failSrv.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Name: "prewarmed-ws"}); status.Code(err) != codes.Internal {
+		t.Fatalf("DeleteWorkspace with FindTasksByWorkspace error = %v, want Internal", err)
+	}
+	if _, err := mem.GetWorkspace(ctx, "default", "prewarmed-ws"); err != nil {
+		t.Fatalf("workspace missing from store after failed DeleteWorkspace: %v", err)
+	}
+	if tags, err := sub.Client().ListTags(ctx, "default"); err != nil || len(tags) != 1 {
+		t.Fatalf("tags after failed DeleteWorkspace = (%+v, %v), want 1 tag preserved", tags, err)
+	}
+}

@@ -246,6 +246,49 @@ func (s *Store) ListTasks(ctx context.Context, atespace string, limit, offset in
 	return list(ctx, s, tasksTable, atespace, limit, offset, func() *v1alpha1.Task { return &v1alpha1.Task{} })
 }
 
+// taskRefExpr is a SQL expression extracting a bound resource name from a
+// task's protojson document. Values are package constants matching the partial
+// indexes in schema.sql, never user input.
+type taskRefExpr string
+
+const (
+	taskWorkspaceRefExpr taskRefExpr = `data->'spec'->'workspace'->>'name'`
+	taskGatewayRefExpr   taskRefExpr = `data->'spec'->'gateway'->>'name'`
+)
+
+func (s *Store) findTasksByRef(ctx context.Context, expr taskRefExpr, atespace, refName string, limit int64) ([]string, error) {
+	if refName == "" {
+		return nil, nil
+	}
+	query := `SELECT name FROM tasks WHERE atespace = $1 AND (` + string(expr) + `) = $2 ORDER BY name`
+	args := []any{defaultAtespace(atespace), refName}
+	if limit > 0 {
+		query += ` LIMIT $3`
+		args = append(args, limit)
+	}
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("finding tasks: %w", err)
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, fmt.Errorf("finding tasks: %w", err)
+	}
+	return names, nil
+}
+
+// FindTasksByWorkspace returns the names of up to limit tasks in atespace
+// binding workspace (all matching tasks when limit <= 0), ordered by name.
+func (s *Store) FindTasksByWorkspace(ctx context.Context, atespace, workspace string, limit int64) ([]string, error) {
+	return s.findTasksByRef(ctx, taskWorkspaceRefExpr, atespace, workspace, limit)
+}
+
+// FindTasksByGateway returns the names of up to limit tasks in atespace
+// binding gateway (all matching tasks when limit <= 0), ordered by name.
+func (s *Store) FindTasksByGateway(ctx context.Context, atespace, gateway string, limit int64) ([]string, error) {
+	return s.findTasksByRef(ctx, taskGatewayRefExpr, atespace, gateway, limit)
+}
+
 // UpdateTaskStatus replaces only the status of a task. It does not change the
 // task's position in lists.
 func (s *Store) UpdateTaskStatus(ctx context.Context, atespace, name string, status *v1alpha1.TaskStatus) error {

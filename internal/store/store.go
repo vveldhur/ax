@@ -32,6 +32,12 @@ type Store interface {
 	SaveTask(ctx context.Context, task *v1alpha1.Task) error
 	GetTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error)
 	ListTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error)
+	// FindTasksByWorkspace returns the names of up to limit tasks in atespace
+	// binding workspace (all matching tasks when limit <= 0), ordered by name.
+	FindTasksByWorkspace(ctx context.Context, atespace, workspace string, limit int64) ([]string, error)
+	// FindTasksByGateway returns the names of up to limit tasks in atespace
+	// binding gateway (all matching tasks when limit <= 0), ordered by name.
+	FindTasksByGateway(ctx context.Context, atespace, gateway string, limit int64) ([]string, error)
 	UpdateTaskStatus(ctx context.Context, atespace, name string, status *v1alpha1.TaskStatus) error
 	DeleteTask(ctx context.Context, atespace, name string) error
 

@@ -146,6 +146,42 @@ func (s *MemoryStore) ListTasks(ctx context.Context, atespace string, limit, off
 	return paginate(result, limit, offset), nil
 }
 
+func (s *MemoryStore) findTasksByRef(atespace, refName string, limit int64, getRef func(*v1alpha1.Task) string) []string {
+	if refName == "" {
+		return nil
+	}
+	if atespace == "" {
+		atespace = "default"
+	}
+
+	s.mu.RLock()
+	var names []string
+	for _, t := range s.tasks {
+		if t.GetMetadata().GetAtespace() == atespace && getRef(t) == refName {
+			names = append(names, t.GetMetadata().GetName())
+		}
+	}
+	s.mu.RUnlock()
+
+	sort.Strings(names)
+	if limit > 0 && int64(len(names)) > limit {
+		names = names[:limit]
+	}
+	return names
+}
+
+func (s *MemoryStore) FindTasksByWorkspace(ctx context.Context, atespace, workspace string, limit int64) ([]string, error) {
+	return s.findTasksByRef(atespace, workspace, limit, func(t *v1alpha1.Task) string {
+		return t.GetSpec().GetWorkspace().GetName()
+	}), nil
+}
+
+func (s *MemoryStore) FindTasksByGateway(ctx context.Context, atespace, gateway string, limit int64) ([]string, error) {
+	return s.findTasksByRef(atespace, gateway, limit, func(t *v1alpha1.Task) string {
+		return t.GetSpec().GetGateway().GetName()
+	}), nil
+}
+
 func (s *MemoryStore) UpdateTaskStatus(ctx context.Context, atespace, name string, status *v1alpha1.TaskStatus) error {
 	key := taskKey(atespace, name)
 

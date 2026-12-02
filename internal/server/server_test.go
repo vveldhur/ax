@@ -584,6 +584,19 @@ func (f *failListTasksStore) ListTasks(context.Context, string, int64, int64) ([
 	return nil, f.err
 }
 
+type failFindTasksStore struct {
+	store.Store
+	err error
+}
+
+func (f *failFindTasksStore) FindTasksByWorkspace(context.Context, string, string, int64) ([]string, error) {
+	return nil, f.err
+}
+
+func (f *failFindTasksStore) FindTasksByGateway(context.Context, string, string, int64) ([]string, error) {
+	return nil, f.err
+}
+
 type failGetModelStore struct {
 	store.Store
 	err error
@@ -815,7 +828,7 @@ func TestServer_SuspendAndResumeTask_ActorGone(t *testing.T) {
 
 // A resume fails while the store cannot read the task's Workspace, and does
 // not start the task's actor. Neither the Workspace nor the Gateway is deleted
-// while the store cannot list the tasks that may bind it. A Workspace that no
+// while the store cannot check for tasks that may bind it. A Workspace that no
 // longer exists is not an error.
 func TestServer_ResumeAndSuspendWithStoreError(t *testing.T) {
 	ctx := context.Background()
@@ -856,13 +869,20 @@ func TestServer_ResumeAndSuspendWithStoreError(t *testing.T) {
 		t.Errorf("actor state after the failed request = %v, want suspended", actor.GetStatus().GetState())
 	}
 
-	noList := server.NewServer(&failListTasksStore{Store: mem, err: storeErr}, newTestTaskManager(sub))
-	const listMsg = "listing tasks: store unavailable"
-	if _, err := noList.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Name: "ws"}); status.Code(err) != codes.Internal || status.Convert(err).Message() != listMsg {
-		t.Errorf("DeleteWorkspace: got %v, want Internal %q", err, listMsg)
+	noFind := server.NewServer(&failFindTasksStore{Store: mem, err: storeErr}, newTestTaskManager(sub))
+	const wsFindMsg = `finding tasks for workspace "ws": store unavailable`
+	if _, err := noFind.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Name: "ws"}); status.Code(err) != codes.Internal || status.Convert(err).Message() != wsFindMsg {
+		t.Errorf("DeleteWorkspace: got %v, want Internal %q", err, wsFindMsg)
 	}
-	if _, err := noList.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Name: "gw"}); status.Code(err) != codes.Internal || status.Convert(err).Message() != listMsg {
-		t.Errorf("DeleteGateway: got %v, want Internal %q", err, listMsg)
+	if _, err := mem.GetWorkspace(ctx, "default", "ws"); err != nil {
+		t.Errorf("workspace was deleted despite FindTasksByWorkspace error: %v", err)
+	}
+	const gwFindMsg = `finding tasks for gateway "gw": store unavailable`
+	if _, err := noFind.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Name: "gw"}); status.Code(err) != codes.Internal || status.Convert(err).Message() != gwFindMsg {
+		t.Errorf("DeleteGateway: got %v, want Internal %q", err, gwFindMsg)
+	}
+	if _, err := mem.GetGateway(ctx, "default", "gw"); err != nil {
+		t.Errorf("gateway was deleted despite FindTasksByGateway error: %v", err)
 	}
 
 	if err := mem.DeleteWorkspace(ctx, "default", "ws"); err != nil {
@@ -1510,6 +1530,83 @@ func TestCreateTask_CoordinatesWithDeleteWorkspaceAndGateway(t *testing.T) {
 	}
 	if ws, gw := deleteWorkspace(ctx), deleteGateway(ctx); ws != codes.FailedPrecondition || gw != codes.FailedPrecondition {
 		t.Errorf("deletes after the task is stored: got %v and %v, want FailedPrecondition", ws, gw)
+	}
+}
+
+// DeleteWorkspace and DeleteGateway check bindings via the dedicated Store
+// lookup methods rather than scanning tasks with ListTasks, and scope the
+// check to the deleted resource's atespace.
+func TestDeleteWorkspaceAndGateway_UsesIndexedTaskLookup(t *testing.T) {
+	ctx := t.Context()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+
+	for _, ns := range []string{"default", "other"} {
+		if err := mem.SaveWorkspace(ctx, &v1alpha1.Workspace{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: ns, Name: "ws"},
+			Spec:     &v1alpha1.WorkspaceSpec{},
+		}); err != nil {
+			t.Fatalf("SaveWorkspace(%s): %v", ns, err)
+		}
+		if err := mem.SaveGateway(ctx, &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: ns, Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{"a.example.com"}},
+			}}},
+		}); err != nil {
+			t.Fatalf("SaveGateway(%s): %v", ns, err)
+		}
+	}
+
+	setupSrv := server.NewServer(mem, newTestTaskManager(sub))
+	for _, tc := range []struct {
+		atespace, name string
+	}{
+		{atespace: "default", name: "bound-task"},
+		{atespace: "other", name: "other-task"},
+	} {
+		if _, err := setupSrv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: tc.atespace, Name: tc.name},
+			Spec: &v1alpha1.TaskSpec{
+				Profile:   &v1alpha1.Profile{Image: "alpine"},
+				Workspace: &v1alpha1.WorkspaceRef{Name: "ws"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "gw"},
+			},
+		}}); err != nil {
+			t.Fatalf("CreateTask(%s/%s): %v", tc.atespace, tc.name, err)
+		}
+	}
+
+	// Wrap the store so any call to ListTasks fails immediately.
+	srv := server.NewServer(&failListTasksStore{Store: mem, err: errors.New("ListTasks must not be called")}, newTestTaskManager(sub))
+
+	_, err := srv.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Name: "ws"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), `bound by task "bound-task"`) {
+		t.Fatalf("DeleteWorkspace(bound) = %v, want FailedPrecondition naming bound-task", err)
+	}
+	_, err = srv.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Name: "gw"})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), `bound by task "bound-task"`) {
+		t.Fatalf("DeleteGateway(bound) = %v, want FailedPrecondition naming bound-task", err)
+	}
+
+	// Removing the binding task in "default" allows deleting default/ws and
+	// default/gw even though other/other-task still binds other/ws and other/gw.
+	if _, err := srv.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Name: "bound-task"}); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
+	}
+	if _, err := srv.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Name: "ws"}); err != nil {
+		t.Fatalf("DeleteWorkspace(unbound in default) = %v, want nil", err)
+	}
+	if _, err := srv.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Name: "gw"}); err != nil {
+		t.Fatalf("DeleteGateway(unbound in default) = %v, want nil", err)
+	}
+
+	// Resources in "other" remain bound by other/other-task.
+	if _, err := srv.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Atespace: "other", Name: "ws"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("DeleteWorkspace(other/ws) = %v, want FailedPrecondition", err)
+	}
+	if _, err := srv.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Atespace: "other", Name: "gw"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("DeleteGateway(other/gw) = %v, want FailedPrecondition", err)
 	}
 }
 

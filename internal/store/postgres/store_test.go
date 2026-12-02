@@ -19,11 +19,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/pkg/apis/v1alpha1"
+	"github.com/jackc/pgx/v5"
 )
 
 // testURL returns the database URL from $AX_TEST_POSTGRES_URL, skipping the
@@ -391,5 +394,170 @@ func TestSaveTaskPreservesUnspecifiedState(t *testing.T) {
 	}
 	if got.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_UNSPECIFIED {
 		t.Fatalf("stored state = %v, want UNSPECIFIED", got.GetStatus().GetState())
+	}
+}
+
+func TestFindTasksByWorkspaceAndGateway(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	tasks := []*v1alpha1.Task{
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "task-c"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "shared"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "gw-1"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "task-a"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "shared"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "gw-1"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "task-b"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "shared"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "shared"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "other", Name: "other-task"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "shared"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "gw-1"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "unbound"},
+		},
+	}
+	for _, task := range tasks {
+		if err := s.SaveTask(ctx, task); err != nil {
+			t.Fatalf("SaveTask(%s): %v", task.GetMetadata().GetName(), err)
+		}
+	}
+
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "", 10); err != nil || len(got) != 0 {
+		t.Fatalf("FindTasksByWorkspace(empty) = %v, %v; want empty", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "default", "", 10); err != nil || len(got) != 0 {
+		t.Fatalf("FindTasksByGateway(empty) = %v, %v; want empty", got, err)
+	}
+
+	if got, err := s.FindTasksByWorkspace(ctx, "", "shared", 0); err != nil || !slices.Equal(got, []string{"task-a", "task-b", "task-c"}) {
+		t.Fatalf("FindTasksByWorkspace(all) = %v, %v; want [task-a task-b task-c]", got, err)
+	}
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "shared", 1); err != nil || !slices.Equal(got, []string{"task-a"}) {
+		t.Fatalf("FindTasksByWorkspace(limit=1) = %v, %v; want [task-a]", got, err)
+	}
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "shared", 2); err != nil || !slices.Equal(got, []string{"task-a", "task-b"}) {
+		t.Fatalf("FindTasksByWorkspace(limit=2) = %v, %v; want [task-a task-b]", got, err)
+	}
+	if got, err := s.FindTasksByWorkspace(ctx, "other", "shared", 0); err != nil || !slices.Equal(got, []string{"other-task"}) {
+		t.Fatalf("FindTasksByWorkspace(other) = %v, %v; want [other-task]", got, err)
+	}
+
+	if got, err := s.FindTasksByGateway(ctx, "", "gw-1", 0); err != nil || !slices.Equal(got, []string{"task-a", "task-c"}) {
+		t.Fatalf("FindTasksByGateway(gw-1, all) = %v, %v; want [task-a task-c]", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "default", "gw-1", 1); err != nil || !slices.Equal(got, []string{"task-a"}) {
+		t.Fatalf("FindTasksByGateway(gw-1, limit=1) = %v, %v; want [task-a]", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "default", "shared", 0); err != nil || !slices.Equal(got, []string{"task-b"}) {
+		t.Fatalf("FindTasksByGateway(shared) = %v, %v; want [task-b]", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "other", "gw-1", 0); err != nil || !slices.Equal(got, []string{"other-task"}) {
+		t.Fatalf("FindTasksByGateway(other) = %v, %v; want [other-task]", got, err)
+	}
+
+	// UpdateTaskStatus rewrites data JSONB; verify expression indexes stay accurate.
+	if err := s.UpdateTaskStatus(ctx, "default", "task-a", &v1alpha1.TaskStatus{
+		AteTemplate: &v1alpha1.ObjectRef{Atespace: "default", Name: "tmpl"},
+	}); err != nil {
+		t.Fatalf("UpdateTaskStatus: %v", err)
+	}
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "shared", 1); err != nil || !slices.Equal(got, []string{"task-a"}) {
+		t.Fatalf("FindTasksByWorkspace after status update = %v, %v; want [task-a]", got, err)
+	}
+	if err := s.DeleteTask(ctx, "default", "task-a"); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
+	}
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "shared", 0); err != nil || !slices.Equal(got, []string{"task-b", "task-c"}) {
+		t.Fatalf("FindTasksByWorkspace after delete = %v, %v; want [task-b task-c]", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "default", "gw-1", 0); err != nil || !slices.Equal(got, []string{"task-c"}) {
+		t.Fatalf("FindTasksByGateway after delete = %v, %v; want [task-c]", got, err)
+	}
+}
+
+func TestFindTasksByRefUsesIndexes(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	// Simulate an existing deployment upgrading without migrations: drop the new
+	// indexes while rows already exist, then re-run createSchema.
+	if err := s.SaveTask(ctx, &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "preexisting"},
+		Spec: &v1alpha1.TaskSpec{
+			Workspace: &v1alpha1.WorkspaceRef{Name: "ws-1"},
+			Gateway:   &v1alpha1.GatewayRef{Name: "gw-1"},
+		},
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	if _, err := s.pool.Exec(ctx, `DROP INDEX tasks_atespace_workspace_idx, tasks_atespace_gateway_idx`); err != nil {
+		t.Fatalf("DROP INDEX: %v", err)
+	}
+	if err := createSchema(ctx, s.pool); err != nil {
+		t.Fatalf("createSchema: %v", err)
+	}
+
+	for _, idx := range []string{"tasks_atespace_workspace_idx", "tasks_atespace_gateway_idx"} {
+		var count int
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_indexes WHERE tablename = 'tasks' AND indexname = $1`, idx).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("pg_indexes count for %s = (%d, %v), want 1", idx, count, err)
+		}
+	}
+
+	// Verify both queries match their partial expression indexes in the planner.
+	for _, tc := range []struct {
+		expr    taskRefExpr
+		refName string
+		wantIdx string
+	}{
+		{expr: taskWorkspaceRefExpr, refName: "ws-1", wantIdx: "tasks_atespace_workspace_idx"},
+		{expr: taskGatewayRefExpr, refName: "gw-1", wantIdx: "tasks_atespace_gateway_idx"},
+	} {
+		var planLines []string
+		err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+				return err
+			}
+			rows, err := tx.Query(ctx,
+				`EXPLAIN SELECT name FROM tasks WHERE atespace = $1 AND (`+string(tc.expr)+`) = $2 ORDER BY name LIMIT $3`,
+				"default", tc.refName, int64(1))
+			if err != nil {
+				return err
+			}
+			planLines, err = pgx.CollectRows(rows, pgx.RowTo[string])
+			return err
+		})
+		if err != nil {
+			t.Fatalf("EXPLAIN (%s): %v", tc.wantIdx, err)
+		}
+		plan := strings.Join(planLines, "\n")
+		if !strings.Contains(plan, tc.wantIdx) {
+			t.Errorf("EXPLAIN plan for %s did not use %s:\n%s", tc.expr, tc.wantIdx, plan)
+		}
+	}
+
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "ws-1", 1); err != nil || !slices.Equal(got, []string{"preexisting"}) {
+		t.Fatalf("FindTasksByWorkspace(preexisting) = %v, %v; want [preexisting]", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "default", "gw-1", 1); err != nil || !slices.Equal(got, []string{"preexisting"}) {
+		t.Fatalf("FindTasksByGateway(preexisting) = %v, %v; want [preexisting]", got, err)
 	}
 }

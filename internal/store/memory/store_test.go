@@ -172,3 +172,102 @@ func TestSaveAndUpdateTask(t *testing.T) {
 		t.Fatalf("stored state after update = %v, want SUSPENDED", got.GetStatus().GetState())
 	}
 }
+
+func TestFindTasksByWorkspaceAndGateway(t *testing.T) {
+	ctx := t.Context()
+	s := memory.NewStore()
+
+	tasks := []*v1alpha1.Task{
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "task-c"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "shared"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "gw-1"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "task-a"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "shared"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "gw-1"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "task-b"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "shared"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "shared"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "other", Name: "other-task"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "shared"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "gw-1"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "unbound"},
+		},
+	}
+	for _, task := range tasks {
+		if err := s.SaveTask(ctx, task); err != nil {
+			t.Fatalf("SaveTask(%s): %v", task.GetMetadata().GetName(), err)
+		}
+	}
+
+	// Empty ref name never matches, including unbound tasks.
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "", 10); err != nil || len(got) != 0 {
+		t.Fatalf("FindTasksByWorkspace(empty) = %v, %v; want empty", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "default", "", 10); err != nil || len(got) != 0 {
+		t.Fatalf("FindTasksByGateway(empty) = %v, %v; want empty", got, err)
+	}
+
+	// Deterministic ascending order, default atespace normalization, and limit.
+	if got, err := s.FindTasksByWorkspace(ctx, "", "shared", 0); err != nil || !slices.Equal(got, []string{"task-a", "task-b", "task-c"}) {
+		t.Fatalf("FindTasksByWorkspace(all) = %v, %v; want [task-a task-b task-c]", got, err)
+	}
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "shared", 1); err != nil || !slices.Equal(got, []string{"task-a"}) {
+		t.Fatalf("FindTasksByWorkspace(limit=1) = %v, %v; want [task-a]", got, err)
+	}
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "shared", 2); err != nil || !slices.Equal(got, []string{"task-a", "task-b"}) {
+		t.Fatalf("FindTasksByWorkspace(limit=2) = %v, %v; want [task-a task-b]", got, err)
+	}
+	if got, err := s.FindTasksByWorkspace(ctx, "other", "shared", 0); err != nil || !slices.Equal(got, []string{"other-task"}) {
+		t.Fatalf("FindTasksByWorkspace(other) = %v, %v; want [other-task]", got, err)
+	}
+
+	// Gateway lookup is isolated from workspace names and atespaces.
+	if got, err := s.FindTasksByGateway(ctx, "", "gw-1", 0); err != nil || !slices.Equal(got, []string{"task-a", "task-c"}) {
+		t.Fatalf("FindTasksByGateway(gw-1, all) = %v, %v; want [task-a task-c]", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "default", "gw-1", 1); err != nil || !slices.Equal(got, []string{"task-a"}) {
+		t.Fatalf("FindTasksByGateway(gw-1, limit=1) = %v, %v; want [task-a]", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "default", "shared", 0); err != nil || !slices.Equal(got, []string{"task-b"}) {
+		t.Fatalf("FindTasksByGateway(shared) = %v, %v; want [task-b]", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "other", "gw-1", 0); err != nil || !slices.Equal(got, []string{"other-task"}) {
+		t.Fatalf("FindTasksByGateway(other) = %v, %v; want [other-task]", got, err)
+	}
+
+	// UpdateTaskStatus preserves bindings; DeleteTask removes them.
+	if err := s.UpdateTaskStatus(ctx, "default", "task-a", &v1alpha1.TaskStatus{
+		AteTemplate: &v1alpha1.ObjectRef{Atespace: "default", Name: "tmpl"},
+	}); err != nil {
+		t.Fatalf("UpdateTaskStatus: %v", err)
+	}
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "shared", 1); err != nil || !slices.Equal(got, []string{"task-a"}) {
+		t.Fatalf("FindTasksByWorkspace after status update = %v, %v; want [task-a]", got, err)
+	}
+	if err := s.DeleteTask(ctx, "default", "task-a"); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
+	}
+	if got, err := s.FindTasksByWorkspace(ctx, "default", "shared", 0); err != nil || !slices.Equal(got, []string{"task-b", "task-c"}) {
+		t.Fatalf("FindTasksByWorkspace after delete = %v, %v; want [task-b task-c]", got, err)
+	}
+	if got, err := s.FindTasksByGateway(ctx, "default", "gw-1", 0); err != nil || !slices.Equal(got, []string{"task-c"}) {
+		t.Fatalf("FindTasksByGateway after delete = %v, %v; want [task-c]", got, err)
+	}
+}
