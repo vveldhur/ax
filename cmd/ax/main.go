@@ -247,7 +247,7 @@ Usage:
   ax [command] [flags]
 
 Available Commands:
-  apply -f <file>         Apply resources (tasks, workspaces, gateways, models) from a file or stdin
+  apply -f <file>         Apply resources (tasks, workspaces, gateways, models) from one or more files or stdin
   get tasks               List tasks
   get task <name>         Get a specific task
   get workspaces          List workspaces
@@ -296,12 +296,9 @@ func getAXClient(serverURL string) (v1alpha1.AXClient, *grpc.ClientConn, error) 
 
 // A nil atespace leaves manifest atespaces unchanged and lets the server default missing ones.
 func runApply(serverURL string, atespace *string, args []string) error {
-	data, ok, err := manifestFromArgs(args)
+	sources, err := manifestsFromArgs(args, os.Stdin)
 	if err != nil {
 		return err
-	}
-	if !ok {
-		return fmt.Errorf("missing required flag: -f <file>")
 	}
 
 	client, conn, err := getAXClient(serverURL)
@@ -315,32 +312,35 @@ func runApply(serverURL string, atespace *string, args []string) error {
 
 	// Manifests are parsed here and submitted one resource at a time through the
 	// typed RPCs; the server never sees raw YAML.
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	for docIndex := 1; ; docIndex++ {
-		var doc yaml.Node
-		if err := decoder.Decode(&doc); err != nil {
-			if errors.Is(err, io.EOF) {
-				return nil
+	for _, src := range sources {
+		decoder := yaml.NewDecoder(bytes.NewReader(src.data))
+		for docIndex := 1; ; docIndex++ {
+			var doc yaml.Node
+			if err := decoder.Decode(&doc); err != nil {
+				if errors.Is(err, io.EOF) {
+					break
+				}
+				return fmt.Errorf("%s: decoding document %d: %w", src.name, docIndex, err)
 			}
-			return fmt.Errorf("decoding document %d: %w", docIndex, err)
-		}
-		if doc.Kind == 0 || (doc.Kind == yaml.DocumentNode && len(doc.Content) == 0) {
-			continue // empty document, e.g. a trailing "---"
-		}
-		if doc.Kind == yaml.DocumentNode && len(doc.Content) == 1 {
-			root := doc.Content[0]
-			// yaml.v3 represents empty documents as implicitly tagged null scalars with no value.
-			if root.Kind == yaml.ScalarNode && root.Tag == "!!null" && root.Value == "" && root.Style&yaml.TaggedStyle == 0 {
-				continue
+			if doc.Kind == 0 || (doc.Kind == yaml.DocumentNode && len(doc.Content) == 0) {
+				continue // empty document, e.g. a trailing "---"
 			}
-		}
+			if doc.Kind == yaml.DocumentNode && len(doc.Content) == 1 {
+				root := doc.Content[0]
+				// yaml.v3 represents empty documents as implicitly tagged null scalars with no value.
+				if root.Kind == yaml.ScalarNode && root.Tag == "!!null" && root.Value == "" && root.Style&yaml.TaggedStyle == 0 {
+					continue
+				}
+			}
 
-		kind, name, outcome, err := applyDocument(ctx, client, &doc, atespace)
-		if err != nil {
-			return fmt.Errorf("applying document %d: %w", docIndex, err)
+			kind, name, outcome, err := applyDocument(ctx, client, &doc, atespace)
+			if err != nil {
+				return fmt.Errorf("%s: applying document %d: %w", src.name, docIndex, err)
+			}
+			fmt.Printf("%s.ax.io/%s %s\n", strings.ToLower(kind), name, outcome)
 		}
-		fmt.Printf("%s.ax.io/%s %s\n", strings.ToLower(kind), name, outcome)
 	}
+	return nil
 }
 
 // applyDocument decodes one manifest by its kind and submits it with the matching
@@ -820,28 +820,85 @@ func normalizeKind(kind string) (string, error) {
 	}
 }
 
-// manifestFromArgs returns the manifest named by -f/--file (or stdin for "-").
-// ok is false when no -f flag is present.
-func manifestFromArgs(args []string) (data []byte, ok bool, err error) {
+type manifestSource struct {
+	name string
+	data []byte
+}
+
+// parseManifestPaths extracts all manifest file paths from -f/--file flags
+// (including -f= and --file= forms). It rejects dangling flags, empty paths,
+// duplicate stdin ("-"), and unexpected arguments.
+func parseManifestPaths(args []string) ([]string, error) {
+	var paths []string
+	seenStdin := false
 	for i := 0; i < len(args); i++ {
-		if args[i] != "-f" && args[i] != "--file" {
+		arg := args[i]
+		var flagName, path string
+		switch {
+		case arg == "-f" || arg == "--file":
+			flagName = arg
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("%s requires a file path (or - for stdin)", flagName)
+			}
+			i++
+			path = args[i]
+		case strings.HasPrefix(arg, "-f="):
+			flagName = "-f"
+			path = strings.TrimPrefix(arg, "-f=")
+		case strings.HasPrefix(arg, "--file="):
+			flagName = "--file"
+			path = strings.TrimPrefix(arg, "--file=")
+		case arg != "-" && strings.HasPrefix(arg, "-"):
+			return nil, fmt.Errorf("unknown flag %q", arg)
+		default:
+			return nil, fmt.Errorf("unexpected argument %q (use -f <file> for each manifest)", arg)
+		}
+		if path == "" {
+			return nil, fmt.Errorf("%s requires a file path (or - for stdin)", flagName)
+		}
+		if path == "-" {
+			if seenStdin {
+				return nil, errors.New(`stdin ("-") may only be specified once`)
+			}
+			seenStdin = true
+		}
+		paths = append(paths, path)
+	}
+	if len(paths) == 0 {
+		return nil, errors.New("missing required flag: -f <file>")
+	}
+	return paths, nil
+}
+
+// manifestsFromArgs parses -f/--file flags from args and reads each manifest
+// source in order (reading "-" from stdin). It fails fast before any resources
+// are applied if any flag is invalid, "-" is repeated, or any file cannot be read.
+func manifestsFromArgs(args []string, stdin io.Reader) ([]manifestSource, error) {
+	paths, err := parseManifestPaths(args)
+	if err != nil {
+		return nil, err
+	}
+	sources := make([]manifestSource, len(paths))
+	stdinIndex := -1
+	for i, path := range paths {
+		if path == "-" {
+			stdinIndex = i
 			continue
 		}
-		if i+1 >= len(args) {
-			return nil, true, errors.New("-f requires a file path (or - for stdin)")
-		}
-		path := args[i+1]
-		if path == "-" {
-			data, err = io.ReadAll(os.Stdin)
-		} else {
-			data, err = os.ReadFile(path)
-		}
+		data, err := os.ReadFile(path)
 		if err != nil {
-			return nil, true, fmt.Errorf("reading %s: %w", path, err)
+			return nil, fmt.Errorf("reading %s: %w", path, err)
 		}
-		return data, true, nil
+		sources[i] = manifestSource{name: path, data: data}
 	}
-	return nil, false, nil
+	if stdinIndex >= 0 {
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			return nil, fmt.Errorf("reading -: %w", err)
+		}
+		sources[stdinIndex] = manifestSource{name: "-", data: data}
+	}
+	return sources, nil
 }
 
 // lifecycleRPCTimeout bounds suspend/resume RPCs, which wait for Substrate to

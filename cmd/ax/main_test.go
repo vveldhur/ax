@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -670,6 +671,430 @@ func TestRunDescribeShowsLiveActorUID(t *testing.T) {
 			}
 			if !strings.Contains(string(data), "Actor UID:    "+want+"\n") {
 				t.Errorf("describe output has no Actor UID %q:\n%s", want, data)
+			}
+		})
+	}
+}
+
+type trackingReader struct {
+	r    io.Reader
+	read bool
+}
+
+func (tr *trackingReader) Read(p []byte) (int, error) {
+	tr.read = true
+	return tr.r.Read(p)
+}
+
+func TestManifestsFromArgs(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.yaml")
+	b := filepath.Join(dir, "b.yaml")
+	c := filepath.Join(dir, "c.yaml")
+	missing := filepath.Join(dir, "missing.yaml")
+	for path, content := range map[string]string{
+		a: "doc-a\n",
+		b: "doc-b\n",
+		c: "doc-c\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tests := []struct {
+		name           string
+		args           []string
+		stdin          string
+		want           []manifestSource
+		wantErr        string
+		wantStdinReads bool
+	}{
+		{
+			name: "single -f",
+			args: []string{"-f", a},
+			want: []manifestSource{{name: a, data: []byte("doc-a\n")}},
+		},
+		{
+			name: "single --file",
+			args: []string{"--file", a},
+			want: []manifestSource{{name: a, data: []byte("doc-a\n")}},
+		},
+		{
+			name: "single -f=",
+			args: []string{"-f=" + a},
+			want: []manifestSource{{name: a, data: []byte("doc-a\n")}},
+		},
+		{
+			name: "single --file=",
+			args: []string{"--file=" + a},
+			want: []manifestSource{{name: a, data: []byte("doc-a\n")}},
+		},
+		{
+			name: "multiple mixed forms preserve order",
+			args: []string{"-f", a, "--file", b, "-f=" + c, "--file=" + a},
+			want: []manifestSource{
+				{name: a, data: []byte("doc-a\n")},
+				{name: b, data: []byte("doc-b\n")},
+				{name: c, data: []byte("doc-c\n")},
+				{name: a, data: []byte("doc-a\n")},
+			},
+		},
+		{
+			name: "repeated regular file allowed",
+			args: []string{"-f", a, "-f", a},
+			want: []manifestSource{
+				{name: a, data: []byte("doc-a\n")},
+				{name: a, data: []byte("doc-a\n")},
+			},
+		},
+		{
+			name:           "stdin via -f",
+			args:           []string{"-f", "-"},
+			stdin:          "doc-stdin\n",
+			want:           []manifestSource{{name: "-", data: []byte("doc-stdin\n")}},
+			wantStdinReads: true,
+		},
+		{
+			name:           "stdin via -f=",
+			args:           []string{"-f=-"},
+			stdin:          "doc-stdin\n",
+			want:           []manifestSource{{name: "-", data: []byte("doc-stdin\n")}},
+			wantStdinReads: true,
+		},
+		{
+			name:           "stdin via --file=",
+			args:           []string{"--file=-"},
+			stdin:          "doc-stdin\n",
+			want:           []manifestSource{{name: "-", data: []byte("doc-stdin\n")}},
+			wantStdinReads: true,
+		},
+		{
+			name:  "stdin mixed with files preserves order",
+			args:  []string{"-f", a, "--file=-", "-f=" + b},
+			stdin: "doc-stdin\n",
+			want: []manifestSource{
+				{name: a, data: []byte("doc-a\n")},
+				{name: "-", data: []byte("doc-stdin\n")},
+				{name: b, data: []byte("doc-b\n")},
+			},
+			wantStdinReads: true,
+		},
+		{
+			name:    "no flags",
+			args:    nil,
+			wantErr: "missing required flag: -f <file>",
+		},
+		{
+			name:    "dangling -f",
+			args:    []string{"-f"},
+			wantErr: "-f requires a file path (or - for stdin)",
+		},
+		{
+			name:    "dangling --file",
+			args:    []string{"--file"},
+			wantErr: "--file requires a file path (or - for stdin)",
+		},
+		{
+			name:    "dangling -f after valid file",
+			args:    []string{"-f", a, "-f"},
+			wantErr: "-f requires a file path (or - for stdin)",
+		},
+		{
+			name:    "dangling --file after valid file",
+			args:    []string{"-f", a, "--file"},
+			wantErr: "--file requires a file path (or - for stdin)",
+		},
+		{
+			name:    "empty -f=",
+			args:    []string{"-f="},
+			wantErr: "-f requires a file path (or - for stdin)",
+		},
+		{
+			name:    "empty --file=",
+			args:    []string{"--file="},
+			wantErr: "--file requires a file path (or - for stdin)",
+		},
+		{
+			name:    "empty -f argument",
+			args:    []string{"-f", ""},
+			wantErr: "-f requires a file path (or - for stdin)",
+		},
+		{
+			name:    "duplicate stdin via -f",
+			args:    []string{"-f", "-", "-f", "-"},
+			stdin:   "doc-stdin\n",
+			wantErr: `stdin ("-") may only be specified once`,
+		},
+		{
+			name:    "duplicate stdin across mixed forms",
+			args:    []string{"-f", a, "-f=-", "--file", "-"},
+			stdin:   "doc-stdin\n",
+			wantErr: `stdin ("-") may only be specified once`,
+		},
+		{
+			name:    "missing first file",
+			args:    []string{"-f", missing},
+			wantErr: "reading " + missing,
+		},
+		{
+			name:    "missing second file",
+			args:    []string{"-f", a, "-f", missing},
+			wantErr: "reading " + missing,
+		},
+		{
+			name:    "missing file after stdin fails without reading stdin",
+			args:    []string{"-f", "-", "-f", missing},
+			stdin:   "doc-stdin\n",
+			wantErr: "reading " + missing,
+		},
+		{
+			name:    "unexpected positional argument",
+			args:    []string{"-f", a, b},
+			wantErr: fmt.Sprintf("unexpected argument %q", b),
+		},
+		{
+			name:    "bare dash without -f",
+			args:    []string{"-"},
+			wantErr: `unexpected argument "-"`,
+		},
+		{
+			name:    "unknown flag",
+			args:    []string{"--unknown", a},
+			wantErr: `unknown flag "--unknown"`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stdin := &trackingReader{r: strings.NewReader(tc.stdin)}
+			got, err := manifestsFromArgs(tc.args, stdin)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("manifestsFromArgs(%q) error = %v, want containing %q", tc.args, err, tc.wantErr)
+				}
+				if stdin.read {
+					t.Errorf("manifestsFromArgs(%q) read stdin on error", tc.args)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("manifestsFromArgs(%q) unexpected error: %v", tc.args, err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("manifestsFromArgs(%q) = %+v, want %+v", tc.args, got, tc.want)
+			}
+			if stdin.read != tc.wantStdinReads {
+				t.Errorf("manifestsFromArgs(%q) stdin.read = %v, want %v", tc.args, stdin.read, tc.wantStdinReads)
+			}
+		})
+	}
+}
+
+func TestRunApplyMultipleFiles(t *testing.T) {
+	dir := t.TempDir()
+	ws1 := filepath.Join(dir, "ws1.yaml")
+	ws2AndGW := filepath.Join(dir, "ws2-gw.yaml")
+	task1 := filepath.Join(dir, "task1.yaml")
+	invalidYAML := filepath.Join(dir, "invalid.yaml")
+	missingKind := filepath.Join(dir, "missing-kind.yaml")
+	missingPath := filepath.Join(dir, "does-not-exist.yaml")
+
+	const (
+		ws1Manifest = "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-one\nspec: {}\n"
+		ws2GW       = "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: ws-two\nspec: {}\n---\napiVersion: ax.io/v1alpha1\nkind: Gateway\nmetadata:\n  name: gw-one\nspec: {}\n"
+		task1YAML   = "apiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: task-one\nspec:\n  workspace:\n    name: ws-one\n  profile:\n    image: alpine\n"
+		stdinModel  = "apiVersion: ax.io/v1alpha1\nkind: Model\nmetadata:\n  name: model-stdin\nspec: {}\n"
+	)
+
+	for path, content := range map[string]string{
+		ws1:         ws1Manifest,
+		ws2AndGW:    ws2GW,
+		task1:       task1YAML,
+		invalidYAML: "[\n",
+		missingKind: "metadata:\n  name: broken\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tests := []struct {
+		name           string
+		args           []string
+		stdin          string
+		wantWorkspaces []string
+		wantGateways   []string
+		wantTasks      []string
+		wantModels     []string
+		wantOutput     string
+		wantErr        string
+	}{
+		{
+			name:           "multiple files with mixed flag forms",
+			args:           []string{"-f", ws1, "--file=" + ws2AndGW, "-f=" + task1},
+			wantWorkspaces: []string{"ws-one", "ws-two"},
+			wantGateways:   []string{"gw-one"},
+			wantTasks:      []string{"task-one"},
+			wantOutput:     "workspace.ax.io/ws-one created\nworkspace.ax.io/ws-two created\ngateway.ax.io/gw-one created\ntask.ax.io/task-one created\n",
+		},
+		{
+			name:           "file combined with stdin",
+			args:           []string{"--file", ws1, "-f", "-"},
+			stdin:          stdinModel,
+			wantWorkspaces: []string{"ws-one"},
+			wantModels:     []string{"model-stdin"},
+			wantOutput:     "workspace.ax.io/ws-one created\nmodel.ax.io/model-stdin created\n",
+		},
+		{
+			name:           "stdin before file preserves order",
+			args:           []string{"-f=-", "-f=" + ws1},
+			stdin:          stdinModel,
+			wantWorkspaces: []string{"ws-one"},
+			wantModels:     []string{"model-stdin"},
+			wantOutput:     "model.ax.io/model-stdin created\nworkspace.ax.io/ws-one created\n",
+		},
+		{
+			name:    "missing second file fails fast before applying first",
+			args:    []string{"-f", ws1, "-f", missingPath},
+			wantErr: "reading " + missingPath,
+		},
+		{
+			name:    "dangling second flag fails fast before applying first",
+			args:    []string{"-f", ws1, "-f"},
+			wantErr: "-f requires a file path (or - for stdin)",
+		},
+		{
+			name:    "duplicate stdin fails fast before applying first",
+			args:    []string{"-f", ws1, "-f", "-", "--file=-"},
+			stdin:   stdinModel,
+			wantErr: `stdin ("-") may only be specified once`,
+		},
+		{
+			name:           "invalid YAML in second file reports filename and document",
+			args:           []string{"-f", ws1, "-f", invalidYAML},
+			wantWorkspaces: []string{"ws-one"},
+			wantOutput:     "workspace.ax.io/ws-one created\n",
+			wantErr:        invalidYAML + ": decoding document 1:",
+		},
+		{
+			name:           "missing kind in second file reports filename and document",
+			args:           []string{"-f", ws1, "-f", missingKind},
+			wantWorkspaces: []string{"ws-one"},
+			wantOutput:     "workspace.ax.io/ws-one created\n",
+			wantErr:        missingKind + ": applying document 1: missing kind",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s := memory.NewStore()
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := server.NewServer(s, newTestTaskManager(substratetest.NewServer(t))).GRPCServer()
+			t.Cleanup(srv.Stop)
+			go func() { _ = srv.Serve(listener) }()
+
+			// runApply uses os.Stdout and os.Stdin, so these subtests remain sequential.
+			output, err := os.CreateTemp(t.TempDir(), "stdout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			origStdout := os.Stdout
+			os.Stdout = output
+			t.Cleanup(func() {
+				os.Stdout = origStdout
+				_ = output.Close()
+			})
+
+			if tc.stdin != "" {
+				stdinFile, err := os.CreateTemp(t.TempDir(), "stdin")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := stdinFile.WriteString(tc.stdin); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := stdinFile.Seek(0, io.SeekStart); err != nil {
+					t.Fatal(err)
+				}
+				origStdin := os.Stdin
+				os.Stdin = stdinFile
+				t.Cleanup(func() {
+					os.Stdin = origStdin
+					_ = stdinFile.Close()
+				})
+			}
+
+			runErr := runApply(listener.Addr().String(), nil, tc.args)
+			if tc.wantErr == "" {
+				if runErr != nil {
+					t.Fatalf("runApply(%q) unexpected error: %v", tc.args, runErr)
+				}
+			} else if runErr == nil || !strings.Contains(runErr.Error(), tc.wantErr) {
+				t.Fatalf("runApply(%q) error = %v, want containing %q", tc.args, runErr, tc.wantErr)
+			}
+
+			gotOut, err := os.ReadFile(output.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(gotOut) != tc.wantOutput {
+				t.Errorf("stdout = %q, want %q", gotOut, tc.wantOutput)
+			}
+
+			workspaces, err := s.ListWorkspaces(context.Background(), "default", 100, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(workspaces) != len(tc.wantWorkspaces) {
+				t.Errorf("stored workspaces = %d, want %d", len(workspaces), len(tc.wantWorkspaces))
+			}
+			for _, name := range tc.wantWorkspaces {
+				if _, err := s.GetWorkspace(context.Background(), "default", name); err != nil {
+					t.Errorf("expected workspace %q to be stored: %v", name, err)
+				}
+			}
+
+			gateways, err := s.ListGateways(context.Background(), "default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(gateways) != len(tc.wantGateways) {
+				t.Errorf("stored gateways = %d, want %d", len(gateways), len(tc.wantGateways))
+			}
+			for _, name := range tc.wantGateways {
+				if _, err := s.GetGateway(context.Background(), "default", name); err != nil {
+					t.Errorf("expected gateway %q to be stored: %v", name, err)
+				}
+			}
+
+			tasks, err := s.ListTasks(context.Background(), "default", 100, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(tasks) != len(tc.wantTasks) {
+				t.Errorf("stored tasks = %d, want %d", len(tasks), len(tc.wantTasks))
+			}
+			for _, name := range tc.wantTasks {
+				if _, err := s.GetTask(context.Background(), "default", name); err != nil {
+					t.Errorf("expected task %q to be stored: %v", name, err)
+				}
+			}
+
+			models, err := s.ListModels(context.Background(), "default")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(models) != len(tc.wantModels) {
+				t.Errorf("stored models = %d, want %d", len(models), len(tc.wantModels))
+			}
+			for _, name := range tc.wantModels {
+				if _, err := s.GetModel(context.Background(), "default", name); err != nil {
+					t.Errorf("expected model %q to be stored: %v", name, err)
+				}
 			}
 		})
 	}
