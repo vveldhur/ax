@@ -24,7 +24,6 @@ import (
 	"time"
 
 	"github.com/google/ax/internal/lock"
-	"github.com/jackc/pgx/v5"
 )
 
 type lockMode string
@@ -46,10 +45,11 @@ const (
 // Session-level advisory locks were not used to hold leases across operations
 // because they belong to a database session: a lock held across a long
 // Substrate call would pin a pooled connection for that long, and would be
-// released silently if that connection dropped. Instead, tryAcquire uses a
-// transaction-scoped advisory lock (pg_advisory_xact_lock) only for the
-// sub-millisecond check-and-insert transaction so concurrent shared and
-// exclusive acquisitions on the same key serialize cleanly under READ COMMITTED.
+// released silently if that connection dropped. Instead, tryAcquire calls the
+// try_acquire_lock PL/pgSQL function in a single round trip; inside that
+// function, a transaction-scoped advisory lock (pg_advisory_xact_lock)
+// serializes concurrent shared and exclusive acquisitions on the same key under
+// READ COMMITTED for the sub-millisecond check-and-insert statement.
 //
 // # Lease renewal
 //
@@ -131,45 +131,14 @@ func (s *Store) acquireLock(ctx context.Context, kind, atespace, name string, mo
 }
 
 // tryAcquire atomically purges expired leases for key and inserts a new lease
-// row if no conflicting lease is currently held.
+// row if no conflicting lease is currently held, in a single PostgreSQL round
+// trip via the try_acquire_lock PL/pgSQL function.
 func (s *Store) tryAcquire(ctx context.Context, key, token string, mode lockMode) (bool, error) {
 	var acquired bool
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		// 1. Serialize concurrent RLock/Lock attempts on the same key (2-arg int4
-		// advisory lock space, released automatically when BeginFunc commits).
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('ax:lock'), hashtext($1))`, key); err != nil {
-			return err
-		}
-
-		// 2. Reclaim any expired leases left behind by crashed holders.
-		if _, err := tx.Exec(ctx, `DELETE FROM locks WHERE key = $1 AND expires_at <= clock_timestamp()`, key); err != nil {
-			return err
-		}
-
-		// 3. Check for conflicting active leases: exclusive ('X') conflicts with
-		// any active row; shared ('S') conflicts only with an active 'X' row.
-		conflictSQL := `SELECT EXISTS (SELECT 1 FROM locks WHERE key = $1)`
-		if mode == lockModeShared {
-			conflictSQL = `SELECT EXISTS (SELECT 1 FROM locks WHERE key = $1 AND mode = 'X')`
-		}
-		var blocked bool
-		if err := tx.QueryRow(ctx, conflictSQL, key).Scan(&blocked); err != nil {
-			return err
-		}
-		if blocked {
-			return nil
-		}
-
-		// 4. No conflict: record this holder's lease row.
-		if _, err := tx.Exec(ctx, `
-			INSERT INTO locks (key, token, mode, expires_at)
-			VALUES ($1, $2, $3, clock_timestamp() + $4 * interval '1 millisecond')`,
-			key, token, string(mode), s.ttlMillis()); err != nil {
-			return err
-		}
-		acquired = true
-		return nil
-	})
+	err := s.pool.QueryRow(ctx,
+		`SELECT try_acquire_lock($1, $2, $3, $4)`,
+		key, token, string(mode), s.ttlMillis(),
+	).Scan(&acquired)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return false, ctxErr

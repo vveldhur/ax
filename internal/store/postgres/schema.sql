@@ -68,3 +68,46 @@ BEGIN
         ALTER TABLE locks ADD PRIMARY KEY (key, token);
     END IF;
 END $$;
+
+-- Atomically purges expired leases for p_key and inserts a new lease row if no
+-- conflicting active lease exists, all in one round trip. Because PL/pgSQL
+-- functions are VOLATILE by default, PostgreSQL takes a fresh READ COMMITTED
+-- snapshot for each statement strictly after pg_advisory_xact_lock is acquired.
+CREATE OR REPLACE FUNCTION try_acquire_lock(
+    p_key    text,
+    p_token  text,
+    p_mode   text,
+    p_ttl_ms bigint
+) RETURNS boolean
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_now     timestamptz;
+    v_blocked boolean;
+BEGIN
+    IF p_mode IS DISTINCT FROM 'S' AND p_mode IS DISTINCT FROM 'X' THEN
+        RAISE EXCEPTION 'invalid lock mode: %', p_mode;
+    END IF;
+
+    -- Serialize concurrent RLock/Lock attempts on the same key (2-arg int4
+    -- advisory lock space, released automatically when the statement commits).
+    PERFORM pg_advisory_xact_lock(hashtext('ax:lock'), hashtext(p_key));
+
+    v_now := clock_timestamp();
+    DELETE FROM locks WHERE key = p_key AND expires_at <= v_now;
+
+    IF p_mode = 'S' THEN
+        SELECT EXISTS (SELECT 1 FROM locks WHERE key = p_key AND mode = 'X') INTO v_blocked;
+    ELSE
+        SELECT EXISTS (SELECT 1 FROM locks WHERE key = p_key) INTO v_blocked;
+    END IF;
+
+    IF v_blocked THEN
+        RETURN false;
+    END IF;
+
+    INSERT INTO locks (key, token, mode, expires_at)
+    VALUES (p_key, p_token, p_mode, v_now + p_ttl_ms * interval '1 millisecond');
+    RETURN true;
+END;
+$$;
